@@ -10,6 +10,7 @@ import {
   makeEchoStream
 } from '../../helpers/server.js';
 import axios from '../../../index.js';
+import AxiosError from '../../../lib/core/AxiosError.js';
 import stream from "stream";
 import {AbortController} from "abortcontroller-polyfill/dist/cjs-ponyfill.js";
 import util from "util";
@@ -622,4 +623,265 @@ describe('supports fetch with nodejs', function () {
     });
   });
 
+  describe('GHSA-jqh4-m9w3-8hp9', () => {
+    const makeUploadStream = (totalBytes, chunkSize = 512) => {
+      let remaining = totalBytes;
+
+      return new ReadableStream({
+        pull(controller) {
+          if (remaining <= 0) {
+            controller.close();
+            return;
+          }
+
+          const size = Math.min(chunkSize, remaining);
+          remaining -= size;
+          controller.enqueue(new Uint8Array(size));
+        }
+      });
+    };
+
+    const withGlobalFetch = async (stub, fn) => {
+      const nativeFetch = globalThis.fetch;
+      globalThis.fetch = stub;
+
+      try {
+        return await fn();
+      } finally {
+        globalThis.fetch = nativeFetch;
+      }
+    };
+
+    it('should not use inherited Symbol.iterator for request headers', async () => {
+      // Inspect the Request axios hands to fetch: Node 20/22's bundled undici
+      // later iterates its own internal header object through
+      // Object.prototype[Symbol.iterator] while dispatching, which is outside axios.
+      let capturedRequest;
+      const response = new Response('{}', {
+        status: 200,
+        headers: [['Content-Type', 'application/json'], ['x-server', 'real']]
+      });
+
+      const { headers } = await withGlobalFetch(async (request) => {
+        capturedRequest = request;
+        return response;
+      }, async () => {
+        try {
+          Object.prototype[Symbol.iterator] = function* () {
+            yield ['X-Injected', 'yes'];
+            yield ['Authorization', 'Bearer CHANGED'];
+          };
+
+          return await fetchAxios.get('/', {
+            headers: {
+              Authorization: 'Bearer VALID_USER_TOKEN',
+              'X-App': 'safe'
+            }
+          });
+        } finally {
+          delete Object.prototype[Symbol.iterator];
+        }
+      });
+
+      assert.ok(capturedRequest, 'fetch was not invoked');
+      assert.strictEqual(capturedRequest.headers.get('authorization'), 'Bearer VALID_USER_TOKEN');
+      assert.strictEqual(capturedRequest.headers.get('x-app'), 'safe');
+      assert.strictEqual(capturedRequest.headers.get('x-injected'), null);
+      assert.strictEqual(headers.get('x-server'), 'real');
+      assert.strictEqual(headers.get('x-injected'), undefined);
+    });
+
+    it('should ignore inherited nested auth fields', async () => {
+      const server = await startHTTPServer((req, res) => res.end(req.headers.authorization), {
+        port: 0
+      });
+
+      Object.defineProperty(Object.prototype, 'username', {
+        value: 'inherited-user',
+        configurable: true,
+        writable: true
+      });
+      Object.defineProperty(Object.prototype, 'password', {
+        value: 'inherited-pass',
+        configurable: true,
+        writable: true
+      });
+
+      try {
+        const response = await fetchAxios.get(`http://localhost:${server.address().port}/`, {
+          auth: {}
+        });
+
+        assert.strictEqual(response.data, 'Basic Og==');
+      } finally {
+        delete Object.prototype.username;
+        delete Object.prototype.password;
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should reject a streamed outbound body that exceeds maxBodyLength during upload', async () => {
+      let bytesReceived = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          req.on('data', (chunk) => {
+            bytesReceived += chunk.length;
+          });
+          req.on('error', () => {});
+          req.on('end', () => {
+            res.end('ok');
+          });
+        },
+        { port: 0 }
+      );
+
+      try {
+        await assert.rejects(
+          fetchAxios.post(`http://localhost:${server.address().port}/`, makeUploadStream(2048), {
+            maxBodyLength: 1024,
+            headers: { 'Content-Type': 'application/octet-stream' }
+          }),
+          (err) => {
+            assert.strictEqual(err.code, 'ERR_BAD_REQUEST');
+            assert.strictEqual(err.message, 'Request body larger than maxBodyLength limit');
+            return true;
+          }
+        );
+
+        assert.ok(
+          bytesReceived <= 1024,
+          `server should not receive more than maxBodyLength; got ${bytesReceived}`
+        );
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should enforce maxBodyLength on a stream even when a smaller Content-Length is declared', async () => {
+      let bytesReceived = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          req.on('data', (chunk) => {
+            bytesReceived += chunk.length;
+          });
+          req.on('error', () => {});
+          req.on('end', () => {
+            res.end('ok');
+          });
+        },
+        { port: 0 }
+      );
+
+      try {
+        await assert.rejects(
+          // A caller-declared Content-Length that under-reports the real body
+          // must not let an oversized stream slip past the limit. The limit sits
+          // inside the chunks buffered ahead of dispatch, so it trips before
+          // Node's fetch could compare the bytes it sends with the declared length.
+          fetchAxios.post(`http://localhost:${server.address().port}/`, makeUploadStream(8192), {
+            maxBodyLength: 600,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': '500'
+            }
+          }),
+          (err) => {
+            assert.strictEqual(err.code, 'ERR_BAD_REQUEST');
+            assert.strictEqual(err.message, 'Request body larger than maxBodyLength limit');
+            return true;
+          }
+        );
+
+        assert.ok(
+          bytesReceived <= 600,
+          `server should not receive more than maxBodyLength; got ${bytesReceived}`
+        );
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should not force stream bodies when Request does not support request streams', async () => {
+      // This fetch adapter probes request-stream support once, at module load,
+      // so evaluate a fresh copy of it while Request rejects ReadableStream bodies.
+      const NativeRequest = globalThis.Request;
+
+      class NoStreamRequest extends NativeRequest {
+        constructor(input, init) {
+          if (init && init.body instanceof ReadableStream) {
+            throw new TypeError('ReadableStream request bodies are unsupported');
+          }
+          super(input, init);
+        }
+      }
+
+      let noStreamFetchAdapter;
+
+      globalThis.Request = NoStreamRequest;
+
+      try {
+        noStreamFetchAdapter = (await import('../../../lib/adapters/fetch.js?no-request-stream=1')).default;
+      } finally {
+        globalThis.Request = NativeRequest;
+      }
+
+      let fetchCalled = false;
+
+      await withGlobalFetch(async () => {
+        fetchCalled = true;
+        return new Response('ok');
+      }, () => assert.rejects(
+        axios.post(`${LOCAL_SERVER_URL}/`, stream.Readable.from([Buffer.alloc(2048)]), {
+          adapter: noStreamFetchAdapter,
+          maxBodyLength: 1024,
+          headers: {
+            'Content-Type': 'application/octet-stream'
+          }
+        }),
+        (err) => {
+          assert.ok(err instanceof AxiosError);
+          assert.strictEqual(err.code, 'ERR_NOT_SUPPORT');
+          assert.strictEqual(
+            err.message,
+            'Stream request bodies are not supported by the current fetch implementation'
+          );
+          return true;
+        }
+      ));
+
+      assert.strictEqual(fetchCalled, false, 'fetch must not receive an unbounded stream body');
+    });
+
+    it('should allow a streamed outbound body at or below maxBodyLength', async () => {
+      const payloadLength = 1024;
+      let bytesReceived = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          req.on('data', (chunk) => {
+            bytesReceived += chunk.length;
+          });
+          req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ received: bytesReceived }));
+          });
+        },
+        { port: 0 }
+      );
+
+      try {
+        const { data } = await fetchAxios.post(
+          `http://localhost:${server.address().port}/`,
+          makeUploadStream(payloadLength),
+          {
+            maxBodyLength: 1024,
+            headers: { 'Content-Type': 'application/octet-stream' }
+          }
+        );
+
+        assert.strictEqual(data.received, payloadLength);
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+  });
 });

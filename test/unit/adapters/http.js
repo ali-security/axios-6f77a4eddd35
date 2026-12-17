@@ -846,6 +846,22 @@ describe('supports http with nodejs', function () {
     });
   });
 
+  it('should normalize nullish own basic auth credentials to empty strings', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(req.headers.authorization);
+    }).listen(4444, function () {
+      axios.get('http://localhost:4444/', {
+        auth: {
+          username: undefined,
+          password: null
+        }
+      }).then(function (res) {
+        assert.equal(res.data, 'Basic ' + Buffer.from(':', 'utf8').toString('base64'));
+        done();
+      }).catch(done);
+    });
+  });
+
   it('should provides a default User-Agent header', function (done) {
     server = http.createServer(function (req, res) {
       res.end(req.headers['user-agent']);

@@ -80,4 +80,77 @@ describe('utils', function (){
       assert.strictEqual(JSON.stringify(jsonObject), JSON.stringify({x: 1, y:2, obj: {ok: 1}}))
     });
   });
+
+  describe('prototype pollution safe checks', function () {
+    it('should ignore inherited symbol properties when validating plain Object', function () {
+      try {
+        Object.prototype[Symbol.iterator] = function* () {
+          yield ['x-injected', 'yes'];
+        };
+        Object.prototype[Symbol.toStringTag] = 'Custom';
+
+        assert.strictEqual(utils.isPlainObject({}), true);
+        assert.strictEqual(utils.isPlainObject([]), false);
+        assert.strictEqual(utils.isPlainObject({
+          [Symbol.iterator]: function* () {
+            yield ['x-own', 'yes'];
+          }
+        }), false);
+        assert.strictEqual(utils.isPlainObject({
+          [Symbol.toStringTag]: 'Custom'
+        }), false);
+      } finally {
+        delete Object.prototype[Symbol.iterator];
+        delete Object.prototype[Symbol.toStringTag];
+      }
+    });
+
+    it('should treat an object with a genuinely inherited iterator as non-plain', function () {
+      // Iterator inherited from a custom (non-Object.prototype) source: this is a
+      // real iterable, not prototype pollution, so it must not be classified plain.
+      const proto = Object.create(null);
+      proto[Symbol.iterator] = function* () {
+        yield ['x', '1'];
+      };
+
+      assert.strictEqual(utils.isPlainObject(Object.create(proto)), false);
+    });
+
+    it('should stop safe prototype-chain reads on cyclic Proxy prototypes', function () {
+      let calls = 0;
+      let proxy;
+      proxy = new Proxy({}, {
+        getPrototypeOf() {
+          calls += 1;
+          if (calls > 5) {
+            throw new Error('cycled');
+          }
+          return proxy;
+        }
+      });
+
+      assert.strictEqual(utils.hasOwnInPrototypeChain(proxy, 'missing'), false);
+      assert.strictEqual(utils.getSafeProp(proxy, 'missing'), undefined);
+      assert.ok(calls <= 2);
+    });
+
+    it('should read own and template-inherited values but not polluted ones', function () {
+      const template = { serialize: 'template' };
+
+      try {
+        Object.defineProperty(Object.prototype, 'encode', {
+          value: 'polluted',
+          configurable: true,
+          writable: true
+        });
+
+        assert.strictEqual(utils.getSafeProp({ encode: 'own' }, 'encode'), 'own');
+        assert.strictEqual(utils.getSafeProp(Object.create(template), 'serialize'), 'template');
+        assert.strictEqual(utils.getSafeProp({}, 'encode'), undefined);
+        assert.strictEqual(utils.getSafeProp(null, 'encode'), undefined);
+      } finally {
+        delete Object.prototype.encode;
+      }
+    });
+  });
 });
