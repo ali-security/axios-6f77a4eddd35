@@ -4,11 +4,13 @@ import assert from "assert";
 import http from "http";
 import net from "net";
 import {EventEmitter} from "events";
+import vm from "vm";
 import utils from "../../../lib/utils.js";
 import mergeConfig from "../../../lib/core/mergeConfig.js";
 import defaults from "../../../lib/defaults/index.js";
 import AxiosHeaders from "../../../lib/core/AxiosHeaders.js";
 import httpAdapter from "../../../lib/adapters/http.js";
+import resolveConfig from "../../../lib/helpers/resolveConfig.js";
 import axios from "../../../index.js";
 
 const nodeMajorVersion = parseInt(process.versions.node.split('.')[0], 10);
@@ -1605,6 +1607,502 @@ describe("Prototype Pollution Protection", function () {
       } finally {
         await stop(server);
       }
+    });
+  });
+
+  // Runtime option hardening: values inherited only from a shared prototype
+  // (including another realm's Object.prototype) must not become request
+  // behavior after config merging, after an interceptor replaces the config,
+  // or when read by the FormData, header and fetch Request layers.
+  describe('runtime option prototype hardening (CVE-2026-101902, CVE-2026-101904, CVE-2026-101908)', function () {
+    const respond = (config, data) => Promise.resolve({
+      data: data === undefined ? 'ok' : data,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      config,
+      request: {},
+    });
+
+    const captureAdapter = (sink) => function (config) {
+      sink.config = config;
+      return respond(config);
+    };
+
+    function startWireServer(handler) {
+      return new Promise(function (resolve, reject) {
+        const wireServer = http.createServer(handler);
+        wireServer.once('error', reject);
+        wireServer.listen(0, '127.0.0.1', function () {
+          resolve(wireServer);
+        });
+      });
+    }
+
+    function stopWireServer(wireServer) {
+      return new Promise(function (resolve) {
+        if (!wireServer) {
+          resolve();
+          return;
+        }
+        if (typeof wireServer.closeAllConnections === 'function') {
+          wireServer.closeAllConnections();
+        }
+        wireServer.close(function () {
+          resolve();
+        });
+      });
+    }
+
+    function serverURL(wireServer, path) {
+      return 'http://127.0.0.1:' + wireServer.address().port + (path || '/');
+    }
+
+    afterEach(function () {
+      delete Object.prototype.getHeaders;
+      delete Object.prototype[Symbol.iterator];
+      delete Object.prototype.cache;
+      delete Object.prototype.redirect;
+      delete Object.prototype.body;
+    });
+
+    describe('request method', function () {
+      it('should use GET when the default instance has no own method', async function () {
+        Object.prototype.method = 'DELETE';
+        const sink = {};
+
+        const res = await axios({
+          url: 'http://example.com/default-method',
+          adapter: captureAdapter(sink),
+        });
+
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual(sink.config.method, 'get');
+      });
+
+      it('should still honor an own method', async function () {
+        Object.prototype.method = 'DELETE';
+        const sink = {};
+
+        await axios({
+          url: 'http://example.com/own-method',
+          method: 'PUT',
+          adapter: captureAdapter(sink),
+        });
+
+        assert.strictEqual(sink.config.method, 'put');
+      });
+
+      it('should still honor an own defaults method', async function () {
+        const sink = {};
+        const instance = axios.create({
+          method: 'post',
+          adapter: captureAdapter(sink),
+        });
+
+        await instance.request({ url: '/own-default-method' });
+
+        assert.strictEqual(sink.config.method, 'post');
+      });
+
+      it('should send GET over the wire when Object.prototype.method is polluted', async function () {
+        pollute('method', 'DELETE');
+
+        const wireServer = await startWireServer(function (req, res) {
+          res.end(req.method);
+        });
+
+        try {
+          const res = await axios.request({ url: serverURL(wireServer, '/wire-method') });
+          assert.strictEqual(res.data, 'GET');
+        } finally {
+          await stopWireServer(wireServer);
+        }
+      });
+    });
+
+    describe('interceptor replacement at the dispatch boundary', function () {
+      it('should ignore headers inherited after a request interceptor replaces config', async function () {
+        Object.prototype.headers = { 'X-Injected': 'yes' };
+        const sink = {};
+        const instance = axios.create({ adapter: captureAdapter(sink) });
+
+        instance.interceptors.request.use((config) => {
+          const replacement = { ...config };
+          delete replacement.headers;
+          return replacement;
+        });
+
+        await instance.get('http://example.com/interceptor-headers');
+
+        assert.strictEqual(sink.config.headers.get('X-Injected'), undefined);
+      });
+
+      it('should not send headers inherited from Object.prototype when an interceptor rebuilds config', async function () {
+        pollute('headers', { 'X-Poisoned': 'yes' });
+
+        const wireServer = await startWireServer(function (req, res) {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({
+            poisoned: req.headers['x-poisoned'] === undefined ? null : req.headers['x-poisoned'],
+          }));
+        });
+
+        try {
+          const client = axios.create();
+          client.interceptors.request.use(function (config) {
+            return {
+              url: config.url,
+              method: config.method,
+              timeout: config.timeout,
+            };
+          });
+
+          const res = await client.get(serverURL(wireServer, '/poisoned-headers'));
+          const body = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+
+          assert.strictEqual(body.poisoned, null);
+        } finally {
+          await stopWireServer(wireServer);
+        }
+      });
+
+      it('should ignore behavior inherited after a request interceptor replaces config', async function () {
+        let requestTransformCalled = false;
+        let responseTransformCalled = false;
+
+        Object.prototype.transformRequest = () => {
+          requestTransformCalled = true;
+        };
+        Object.prototype.transformResponse = () => {
+          responseTransformCalled = true;
+        };
+        Object.prototype.cancelToken = {
+          throwIfRequested() {
+            throw new Error('unexpected inherited cancelToken');
+          },
+        };
+        Object.prototype.signal = { aborted: true };
+        Object.prototype.method = 'delete';
+
+        const sink = {};
+        const instance = axios.create({ adapter: captureAdapter(sink) });
+
+        instance.interceptors.request.use((config) => {
+          const replacement = { ...config };
+          delete replacement.transformRequest;
+          delete replacement.transformResponse;
+          delete replacement.cancelToken;
+          delete replacement.signal;
+          delete replacement.method;
+          return replacement;
+        });
+
+        const res = await instance.get('http://example.com/interceptor-behavior');
+
+        assert.strictEqual(requestTransformCalled, false);
+        assert.strictEqual(responseTransformCalled, false);
+        assert.strictEqual(res.data, 'ok');
+        assert.strictEqual(sink.config.method, undefined);
+      });
+
+      it('should ignore an adapter inherited after a request interceptor replaces config', async function () {
+        let called = false;
+
+        Object.prototype.adapter = function (config) {
+          called = true;
+          return respond(config, 'hijacked');
+        };
+
+        const instance = axios.create();
+
+        instance.interceptors.request.use((config) => {
+          const replacement = { ...config };
+          delete replacement.adapter;
+          return replacement;
+        });
+
+        const res = await instance.get('data:text/plain;base64,c2FmZQ==', { responseType: 'text' });
+
+        assert.strictEqual(called, false);
+        assert.strictEqual(res.data, 'safe');
+      });
+
+      it('should preserve config inherited from a non-shared prototype after interception', async function () {
+        const instance = axios.create();
+
+        instance.interceptors.request.use((config) => {
+          const replacement = Object.create({
+            adapter: (resolvedConfig) => respond(resolvedConfig, resolvedConfig.customValue),
+            customValue: 'preserved',
+          });
+
+          replacement.url = config.url;
+          replacement.method = config.method;
+          replacement.headers = config.headers;
+
+          return replacement;
+        });
+
+        const res = await instance.get('/prototype-template');
+
+        assert.strictEqual(res.data, 'preserved');
+      });
+
+      [
+        ['unchanged', ''],
+        ['set to null', 'Object.prototype.constructor = null;'],
+        ['deleted', 'delete Object.prototype.constructor;'],
+        [
+          'replaced by an accessor',
+          "Object.defineProperty(Object.prototype, 'constructor', {" +
+            ' configurable: true, get: function () { return Object; } });',
+        ],
+      ].forEach(([description, mutateConstructor]) => {
+        it(`should exclude a foreign realm Object.prototype with its constructor ${description}`, async function () {
+          const context = vm.createContext({
+            adapter: (config) => respond(config, config.customValue),
+          });
+
+          const replacement = vm.runInContext(
+            "Object.prototype.transformResponse = function () { return 'polluted'; };" +
+              mutateConstructor +
+              "Object.create({ adapter: adapter, customValue: 'preserved' });",
+            context
+          );
+
+          const instance = axios.create();
+
+          instance.interceptors.request.use((config) => {
+            replacement.url = config.url;
+            replacement.method = config.method;
+            replacement.headers = config.headers;
+
+            return replacement;
+          });
+
+          const res = await instance.get('/cross-realm-prototype-template');
+
+          assert.strictEqual(res.data, 'preserved');
+        });
+      });
+
+      it('should preserve an unchanged merged config through dispatch', async function () {
+        let interceptedConfig;
+        let adapterConfig;
+
+        const instance = axios.create({
+          adapter: (config) => {
+            adapterConfig = config;
+            return respond(config);
+          },
+        });
+
+        instance.interceptors.request.use((config) => {
+          interceptedConfig = config;
+          return config;
+        });
+
+        const res = await instance.get('/config-identity');
+
+        assert.strictEqual(adapterConfig, interceptedConfig);
+        assert.strictEqual(res.config, interceptedConfig);
+        assert.strictEqual(Object.getPrototypeOf(adapterConfig), null);
+        assert.strictEqual(
+          Object.prototype.propertyIsEnumerable.call(adapterConfig, 'hasOwnProperty'),
+          false
+        );
+        assert.strictEqual(Object.keys(adapterConfig).includes('hasOwnProperty'), false);
+      });
+
+      it('should materialize a frozen null-prototype interceptor replacement', async function () {
+        let replacement;
+
+        const instance = axios.create({ adapter: (config) => respond(config) });
+
+        instance.interceptors.request.use((config) => {
+          replacement = Object.freeze(Object.assign(Object.create(null), config));
+          return replacement;
+        });
+
+        const res = await instance.get('/frozen-replacement');
+
+        assert.strictEqual(res.data, 'ok');
+        assert.notStrictEqual(res.config, replacement);
+        assert.strictEqual(Object.getPrototypeOf(res.config), null);
+        assert.strictEqual(Object.isFrozen(res.config), false);
+      });
+
+      it('should filter unsafe keys from a null-prototype interceptor replacement', async function () {
+        let replacement;
+
+        const instance = axios.create({
+          adapter: (config) => respond(config, {
+            safe: config.safe,
+            hasProto: Object.prototype.hasOwnProperty.call(config, '__proto__'),
+            hasConstructor: Object.prototype.hasOwnProperty.call(config, 'constructor'),
+            hasPrototype: Object.prototype.hasOwnProperty.call(config, 'prototype'),
+          }),
+        });
+
+        instance.interceptors.request.use((config) => {
+          replacement = Object.assign(Object.create(null), config);
+          replacement.safe = 'preserved';
+          Object.defineProperty(replacement, '__proto__', {
+            value: 'excluded',
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+          replacement.constructor = 'excluded';
+          replacement.prototype = 'excluded';
+          return replacement;
+        });
+
+        const res = await instance.get('/unsafe-own-keys');
+
+        assert.deepStrictEqual(res.data, {
+          safe: 'preserved',
+          hasProto: false,
+          hasConstructor: false,
+          hasPrototype: false,
+        });
+        assert.notStrictEqual(res.config, replacement);
+      });
+
+      it('should normalize a class-based interceptor replacement', async function () {
+        let replacement;
+
+        class ConfigTemplate {
+          marker() {
+            return 'template';
+          }
+        }
+
+        const instance = axios.create({
+          adapter: (config) => respond(config, config.marker()),
+        });
+
+        instance.interceptors.request.use((config) => {
+          replacement = new ConfigTemplate();
+          replacement.url = config.url;
+          replacement.method = config.method;
+          replacement.headers = config.headers;
+          replacement.adapter = config.adapter;
+          return replacement;
+        });
+
+        const res = await instance.get('/normalized-replacement');
+
+        assert.strictEqual(res.data, 'template');
+        assert.notStrictEqual(res.config, replacement);
+        assert.strictEqual(res.config instanceof ConfigTemplate, false);
+        assert.strictEqual(Object.getPrototypeOf(res.config), null);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(res.config, 'marker'), true);
+      });
+
+      it('should keep config.hasOwnProperty available on a materialized replacement', async function () {
+        const sink = {};
+        const instance = axios.create({ adapter: captureAdapter(sink) });
+
+        instance.interceptors.request.use((config) => ({ ...config, custom: 'value' }));
+
+        await instance.get('/has-own-property');
+
+        assert.strictEqual(Object.getPrototypeOf(sink.config), null);
+        assert.strictEqual(sink.config.custom, 'value');
+        assert.strictEqual(sink.config.hasOwnProperty('custom'), true);
+        assert.strictEqual(Object.keys(sink.config).includes('hasOwnProperty'), false);
+      });
+    });
+
+    describe('FormData hooks', function () {
+      it('should not call a FormData getHeaders inherited from Object.prototype', function () {
+        if (typeof globalThis.FormData !== 'function') {
+          this.skip();
+        }
+
+        let called = false;
+        Object.prototype.getHeaders = () => {
+          called = true;
+          return { 'Content-Type': 'application/x-injected' };
+        };
+
+        const resolved = resolveConfig({
+          url: '/upload',
+          data: new globalThis.FormData(),
+        });
+
+        assert.strictEqual(called, false);
+        assert.notStrictEqual(resolved.headers.get('Content-Type'), 'application/x-injected');
+      });
+    });
+
+    describe('headers iteration', function () {
+      it('should not let a polluted Object.prototype[Symbol.iterator] inject request headers', async function () {
+        const sink = {};
+
+        Object.defineProperty(Object.prototype, Symbol.iterator, {
+          configurable: true,
+          writable: true,
+          value: function* () {
+            yield ['X-Injected', 'yes'];
+          },
+        });
+
+        try {
+          await axios.get('http://example.com/users', {
+            adapter: captureAdapter(sink),
+            headers: { 'X-Own': '1' },
+          });
+        } finally {
+          delete Object.prototype[Symbol.iterator];
+        }
+
+        assert.strictEqual(sink.config.headers.get('X-Injected'), undefined);
+        assert.strictEqual(sink.config.headers.get('X-Own'), '1');
+      });
+    });
+
+    describe('fetch adapter Request options', function () {
+      const isFetchSupported =
+        typeof fetch === 'function' && typeof Request === 'function' && typeof Response === 'function';
+
+      let originalFetch;
+
+      beforeEach(function () {
+        if (!isFetchSupported) {
+          this.skip();
+        }
+        originalFetch = globalThis.fetch;
+      });
+
+      afterEach(function () {
+        if (originalFetch) {
+          globalThis.fetch = originalFetch;
+          originalFetch = undefined;
+        }
+      });
+
+      it('should not attach a request body inherited from Object.prototype', async function () {
+        let captured;
+
+        pollute('body', 'injected-body');
+
+        globalThis.fetch = function (input) {
+          captured = input;
+          return Promise.resolve(new Response('ok'));
+        };
+
+        const res = await axios.post('http://127.0.0.1:1/safe-request-body', undefined, {
+          adapter: 'fetch',
+        });
+
+        assert.strictEqual(res.data, 'ok');
+        assert.ok(captured instanceof Request);
+        assert.strictEqual(captured.body, null);
+      });
+
     });
   });
 

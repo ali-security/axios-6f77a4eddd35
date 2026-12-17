@@ -105,10 +105,19 @@ describe('utils', function (){
       }
     });
 
-    it('should treat an object with a genuinely inherited iterator as non-plain', function () {
-      // Iterator inherited from a custom (non-Object.prototype) source: this is a
-      // real iterable, not prototype pollution, so it must not be classified plain.
+    it('should ignore an iterator inherited from a terminal null-prototype boundary', function () {
+      // A terminal application template is indistinguishable from a mutated
+      // foreign Object.prototype, so its inherited members fail closed.
       const proto = Object.create(null);
+      proto[Symbol.iterator] = function* () {
+        yield ['x', '1'];
+      };
+
+      assert.strictEqual(utils.isPlainObject(Object.create(proto)), true);
+    });
+
+    it('should still treat an object with an iterator inherited from a non-terminal template as non-plain', function () {
+      const proto = Object.create(Object.prototype);
       proto[Symbol.iterator] = function* () {
         yield ['x', '1'];
       };

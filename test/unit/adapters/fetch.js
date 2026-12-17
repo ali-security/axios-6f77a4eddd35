@@ -100,6 +100,416 @@ describe('supports fetch with nodejs', function () {
     assert.strictEqual(data.xTest, '');
   });
 
+  // This version has no `env` config option: the fetch adapter resolves the
+  // global fetch and Request at call time, so the globals are swapped instead.
+  const withFetchEnv = async (env, fn) => {
+    const nativeFetch = globalThis.fetch;
+    const NativeRequest = globalThis.Request;
+
+    if (env.fetch) {
+      globalThis.fetch = env.fetch;
+    }
+
+    if (env.Request) {
+      globalThis.Request = env.Request;
+    }
+
+    try {
+      return await fn();
+    } finally {
+      globalThis.fetch = nativeFetch;
+      globalThis.Request = NativeRequest;
+    }
+  };
+
+  it('should pass a fully resolved Request and safe options to a custom fetch implementation', async () => {
+    let captured;
+    const fetchOptions = Object.create({
+      headers: {
+        'X-Injected': 'yes'
+      }
+    });
+    fetchOptions.cache = 'no-store';
+    fetchOptions.redirect = 'error';
+    fetchOptions.customOption = 'custom-value';
+    fetchOptions.credentials = 'omit';
+    fetchOptions.duplex = 'full';
+
+    const customFetch = function (input, init) {
+      captured = {
+        input,
+        init,
+        argumentCount: arguments.length
+      };
+      return Promise.resolve(new Response('ok'));
+    };
+
+    const response = await withFetchEnv({fetch: customFetch}, () => fetchAxios.get('/custom-fetch', {
+      headers: {
+        'X-Safe': 'value'
+      },
+      withCredentials: true,
+      fetchOptions
+    }));
+
+    assert.strictEqual(response.data, 'ok');
+    assert.ok(captured.input instanceof Request);
+    assert.strictEqual(captured.input.headers.get('X-Safe'), 'value');
+    assert.strictEqual(captured.input.headers.get('X-Injected'), null);
+    assert.strictEqual(captured.input.cache, 'no-store');
+    assert.strictEqual(captured.input.redirect, 'error');
+    assert.strictEqual(captured.input.credentials, 'include');
+    assert.strictEqual(captured.input.duplex, 'half');
+    assert.strictEqual(Object.getPrototypeOf(captured.init), null);
+    assert.strictEqual(captured.init.cache, 'no-store');
+    assert.strictEqual(captured.init.redirect, 'error');
+    assert.strictEqual(captured.init.customOption, 'custom-value');
+    assert.strictEqual(captured.init.body, undefined);
+    assert.strictEqual(captured.init.headers, undefined);
+    assert.strictEqual(captured.init.method, undefined);
+    assert.strictEqual(captured.init.signal, undefined);
+    assert.strictEqual(captured.init.credentials, undefined);
+    assert.strictEqual(captured.init.duplex, undefined);
+    assert.strictEqual(captured.argumentCount, 2);
+  });
+
+  it('should not forward Axios-owned fetchOptions that would override the resolved Request', async () => {
+    let captured;
+
+    const response = await withFetchEnv({
+      fetch(input, init) {
+        captured = { input, init };
+        return Promise.resolve(new Response('ok'));
+      }
+    }, () => fetchAxios.post('/owned-options', 'safe-body', {
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-Safe': 'value'
+      },
+      fetchOptions: {
+        method: 'DELETE',
+        headers: { 'X-Injected': 'yes' },
+        body: 'injected-body',
+        signal: 'injected-signal',
+        credentials: 'include',
+        duplex: 'full',
+        cache: 'no-store'
+      }
+    }));
+
+    assert.strictEqual(response.data, 'ok');
+    assert.strictEqual(captured.input.method, 'POST');
+    assert.strictEqual(captured.input.headers.get('X-Safe'), 'value');
+    assert.strictEqual(captured.input.headers.get('X-Injected'), null);
+    assert.strictEqual(await captured.input.text(), 'safe-body');
+    assert.deepStrictEqual(Object.keys(captured.init), ['cache']);
+    assert.strictEqual(captured.init.cache, 'no-store');
+  });
+
+  it('should not let inherited fetchOptions override the request sent by the native fetch', async () => {
+    server = await startHTTPServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          method: req.method,
+          injected: req.headers['x-injected'] === undefined ? null : req.headers['x-injected'],
+          safe: req.headers['x-safe'] === undefined ? null : req.headers['x-safe']
+        })
+      );
+    });
+
+    const fetchOptions = Object.create({
+      method: 'DELETE',
+      headers: {
+        'X-Injected': 'yes'
+      }
+    });
+    fetchOptions.cache = 'no-store';
+
+    const { data } = await fetchAxios.get('/', {
+      headers: {
+        'X-Safe': 'value'
+      },
+      fetchOptions
+    });
+
+    assert.deepStrictEqual(data, { method: 'GET', injected: null, safe: 'value' });
+  });
+
+  describe('Request options inherited from Object.prototype', () => {
+    afterEach(() => {
+      delete Object.prototype.cache;
+      delete Object.prototype.redirect;
+    });
+
+    it('should ignore Request options inherited only from Object.prototype', async () => {
+      let captured;
+
+      Object.prototype.cache = 'no-store';
+      Object.prototype.redirect = 'manual';
+
+      const { data } = await withFetchEnv({
+        fetch(input, init) {
+          captured = { input, init };
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/safe-request-options'));
+
+      assert.strictEqual(data, 'ok');
+      assert.ok(captured.input instanceof Request);
+      assert.strictEqual(captured.input.cache, 'default');
+      assert.strictEqual(captured.input.redirect, 'follow');
+    });
+
+    it('should pass null-prototype fetchOptions to fetch alongside the Request', async () => {
+      let captured;
+
+      Object.prototype.redirect = 'manual';
+
+      const { data } = await withFetchEnv({
+        fetch(input, init) {
+          captured = { input, init };
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/own-request-options', {
+        fetchOptions: { cache: 'no-store' }
+      }));
+
+      assert.strictEqual(data, 'ok');
+      assert.strictEqual(captured.input.cache, 'no-store');
+      assert.strictEqual(captured.input.redirect, 'follow');
+      assert.strictEqual(Object.getPrototypeOf(captured.init), null);
+      assert.strictEqual(captured.init.cache, 'no-store');
+      assert.strictEqual(captured.init.redirect, undefined);
+    });
+  });
+
+  describe('Request defaults on runtimes with restricted cache modes', () => {
+    afterEach(() => {
+      delete Object.prototype.cache;
+      delete Object.prototype.mode;
+      delete Object.prototype.body;
+    });
+
+    it('should omit the default cache mode when the runtime rejects it', async () => {
+      let capturedCache = 'unset';
+
+      class RestrictedCacheRequest extends Request {
+        constructor(url, init) {
+          capturedCache = init && init.cache;
+
+          if (capturedCache !== undefined && capturedCache !== 'no-store') {
+            throw new TypeError(`Unsupported cache mode: ${capturedCache}`);
+          }
+
+          super(url, init);
+        }
+      }
+
+      let captured;
+
+      const response = await withFetchEnv({
+        Request: RestrictedCacheRequest,
+        fetch(input) {
+          captured = input;
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/restricted-cache'));
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(capturedCache, undefined);
+      assert.strictEqual(captured.redirect, 'follow');
+    });
+
+    it('should omit the default cache mode when the rejected mode is also polluted', async () => {
+      let capturedCache = 'unset';
+
+      class RestrictedCacheRequest extends Request {
+        constructor(url, init) {
+          capturedCache = init && init.cache;
+
+          if (capturedCache !== undefined && capturedCache !== 'no-store') {
+            throw new TypeError(`Unsupported cache mode: ${capturedCache}`);
+          }
+
+          super(url, init);
+        }
+      }
+
+      Object.prototype.cache = 'default';
+
+      const response = await withFetchEnv({
+        Request: RestrictedCacheRequest,
+        fetch() {
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/polluted-cache'));
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(capturedCache, undefined);
+    });
+
+    it('should keep the default cache mode when other Request options are polluted', async () => {
+      let captured;
+
+      Object.prototype.cache = 'no-store';
+      Object.prototype.mode = 'navigate';
+
+      const response = await withFetchEnv({
+        fetch(input) {
+          captured = input;
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/polluted-mode'));
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(captured.cache, 'default');
+    });
+
+    [false, true].forEach((polluted) => {
+      it(`should omit cache when every explicit mode is rejected${polluted ? ' with polluted options' : ''}`, async () => {
+        let capturedInit;
+
+        class CacheDisabledRequest extends Request {
+          constructor(input, init) {
+            if (init && init.cache !== undefined) {
+              throw new TypeError(
+                "The 'cache' field on 'RequestInitializerDict' is not implemented."
+              );
+            }
+
+            super(input, init);
+            capturedInit = init;
+          }
+        }
+
+        if (polluted) {
+          Object.prototype.cache = 'default';
+          Object.prototype.mode = 'navigate';
+        }
+
+        const response = await withFetchEnv({
+          Request: CacheDisabledRequest,
+          fetch() {
+            return Promise.resolve(new Response('ok'));
+          }
+        }, () => fetchAxios.get('/cache-disabled'));
+
+        assert.strictEqual(response.data, 'ok');
+        assert.strictEqual(Object.getPrototypeOf(capturedInit), null);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(capturedInit, 'cache'), false);
+        assert.strictEqual(capturedInit.mode, 'cors');
+        assert.strictEqual(capturedInit.redirect, 'follow');
+      });
+    });
+
+    it('should keep the default cache mode when a polluted body prevents capability probes', async () => {
+      let captured;
+
+      Object.prototype.cache = 'no-store';
+      Object.prototype.body = 'unexpected GET body';
+
+      const response = await withFetchEnv({
+        fetch(input) {
+          captured = input;
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/polluted-body'));
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(captured.cache, 'default');
+      assert.strictEqual(captured.body, null);
+    });
+
+    ['no-store', 'no-cache', 'default'].forEach((cache) => {
+      it(`should preserve an explicit ${cache} cache option on a restricted runtime`, async () => {
+        class RestrictedCacheRequest extends Request {
+          constructor(input, init) {
+            if (
+              init &&
+              init.cache !== undefined &&
+              init.cache !== 'no-store' &&
+              init.cache !== 'no-cache'
+            ) {
+              throw new TypeError(`Unsupported cache mode: ${init.cache}`);
+            }
+
+            super(input, init);
+          }
+        }
+
+        let fetchCalls = 0;
+        const fetchOptions = Object.freeze({ cache });
+        const customFetch = (input) => {
+          fetchCalls++;
+          assert.strictEqual(input.cache, cache);
+          return Promise.resolve(new Response('ok'));
+        };
+
+        await withFetchEnv({
+          Request: RestrictedCacheRequest,
+          fetch: customFetch
+        }, async () => {
+          const response = fetchAxios.get('/explicit-cache', { fetchOptions });
+
+          if (cache === 'default') {
+            await assert.rejects(response, { message: 'Unsupported cache mode: default' });
+            assert.strictEqual(fetchCalls, 0);
+          } else {
+            assert.strictEqual((await response).data, 'ok');
+            assert.strictEqual(fetchCalls, 1);
+          }
+        });
+
+        assert.strictEqual(fetchOptions.cache, cache);
+      });
+    });
+
+    // Ported from the upstream browser suite (fetchCache.browser.test.js).
+    [undefined, 'no-store', 'no-cache'].forEach((cache) => {
+      it(`should preserve ${cache || 'the native default'} cache behavior`, async () => {
+        let captured;
+        const response = await withFetchEnv({
+          fetch(input) {
+            captured = input;
+            return Promise.resolve(new Response('ok'));
+          }
+        }, () => fetchAxios.get('/cache', {
+          fetchOptions: cache === undefined ? undefined : { cache }
+        }));
+
+        assert.strictEqual(response.data, 'ok');
+        assert.strictEqual(captured.cache, cache || 'default');
+      });
+    });
+
+    it('should omit cache when the Request implementation rejects every explicit mode', async () => {
+      let capturedInit;
+
+      class CacheDisabledRequest extends Request {
+        constructor(input, init) {
+          if (init && init.cache !== undefined) {
+            throw new TypeError("The 'cache' field on 'RequestInitializerDict' is not implemented.");
+          }
+
+          super(input, init);
+          capturedInit = init;
+        }
+      }
+
+      const response = await withFetchEnv({
+        Request: CacheDisabledRequest,
+        fetch() {
+          return Promise.resolve(new Response('ok'));
+        }
+      }, () => fetchAxios.get('/cache-disabled'));
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(capturedInit, 'cache'), false);
+      assert.strictEqual(capturedInit.redirect, 'follow');
+    });
+  });
+
   describe('responses', async () => {
     it(`should support text response type`, async () => {
       const originalData = 'my data';
