@@ -1,5 +1,13 @@
 import buildFullPath from '../../../lib/core/buildFullPath';
 
+// Resolve a URL against the current page and return its host.
+function resolveHost(url) {
+  const anchor = document.createElement('a');
+  anchor.setAttribute('href', url);
+  anchor.setAttribute('href', anchor.href);
+  return anchor.host;
+}
+
 describe('helpers::buildFullPath', function () {
   it('should combine URLs when the requestedURL is relative', function () {
     expect(buildFullPath('https://api.github.com', '/users')).toBe('https://api.github.com/users');
@@ -25,4 +33,11 @@ describe('helpers::buildFullPath', function () {
     expect(buildFullPath('/api', '/users')).toBe('/api/users');
   });
 
+  it('should keep the request on the current origin with a slash-only baseURL when allowAbsoluteUrls is false', function () {
+    ['\\\\evil.example/users', '/\\evil.example/users', '\t/evil.example/users', '//evil.example/users'].forEach(function (url) {
+      const fullPath = buildFullPath('/', url, false);
+
+      expect(resolveHost(fullPath)).toBe(resolveHost('/'));
+    });
+  });
 });
